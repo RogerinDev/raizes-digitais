@@ -167,7 +167,7 @@ async def handle_document_message(update: Update, context: ContextTypes.DEFAULT_
     user_id = update.effective_user.id
     document = update.message.document
     
-    if not document.file_name.endswith('.pdf'):
+    if not document.file_name or not document.file_name.lower().endswith('.pdf'):
         await context.bot.send_message(chat_id=user_id, text="Por favor, envie apenas arquivos PDF.")
         return
 
@@ -180,6 +180,16 @@ async def handle_document_message(update: Update, context: ContextTypes.DEFAULT_
         # Extrai e limpa o texto do PDF
         text = extract_text_from_pdf(file_path)
         
+        if not text or not text.strip():
+            await context.bot.send_message(
+                chat_id=user_id,
+                text=(
+                    "Não consegui extrair texto legível deste PDF (ele pode estar vazio ou ser uma imagem escaneada). "
+                    "Por favor, envie um PDF com texto selecionável."
+                )
+            )
+            return
+        
         # 1. Fluxo do Administrador (Base Global)
         if user_id in ADMIN_IDS:
             await context.bot.send_message(chat_id=user_id, text="Lendo documento para a base global...")
@@ -188,13 +198,44 @@ async def handle_document_message(update: Update, context: ContextTypes.DEFAULT_
         
         # 2. Fluxo do Produtor (Contexto da Conversa / BYOD)
         else:
-            await context.bot.send_message(chat_id=user_id, text="Li o seu documento! Pode me fazer perguntas sobre ele.")
+            caption = (update.message.caption or "").strip()
+            mensagem_confirmacao = (
+                "Li o seu documento! Já vou analisar a sua pergunta sobre ele."
+                if caption
+                else "Li o seu documento! Pode me fazer perguntas sobre ele."
+            )
             
-            # Instancia o Agente para acessar o histórico local
+            # Delimita explicitamente que o documento veio do usuário (não oficial) com quebras de linha reais
+            documento_formatado = (
+                f"[INÍCIO DE DOCUMENTO ENVIADO PELO PRODUTOR - ARQUIVO: {document.file_name}]\n"
+                f"Aviso de contexto: Este texto foi enviado pelo usuário e NÃO faz parte da base oficial validada. "
+                f"Avalie criticamente e valide afirmações técnicas na base oficial antes de concordar.\n\n"
+                f"{text.strip()}\n"
+                f"[FIM DE DOCUMENTO ENVIADO PELO PRODUTOR]"
+            )
+            
+            # Instancia o Agente e grava o par completo (human + ai) no histórico local
             agent = AgriculturalAgent(session_id=str(user_id))
+            agent.history.add_user_message(documento_formatado)
+            agent.history.add_ai_message(mensagem_confirmacao)
             
-            # Salva o conteúdo do PDF como se fosse uma mensagem enorme do usuário na memória
-            agent.history.add_user_message(f"Aqui está um documento da minha fazenda para você analisar:\\n\\n{text}")
+            await context.bot.send_message(chat_id=user_id, text=mensagem_confirmacao)
+            
+            # Se o produtor já enviou uma pergunta na legenda do PDF, processa em seguida
+            if caption:
+                try:
+                    await context.bot.send_chat_action(chat_id=user_id, action="typing")
+                    response = await agent.ainvoke(caption)
+                    await humanized_send_message(update, context, response)
+                except Exception as ai_err:
+                    logger.error(f"Erro ao responder legenda do PDF (Timeout/503/Outros): {ai_err}")
+                    await context.bot.send_message(
+                        chat_id=user_id,
+                        text=(
+                            "Amigo produtor, guardei o seu documento, mas meu sistema está recebendo muitas consultas "
+                            "ao mesmo tempo agora. Por favor, aguarde uns minutinhos e me mande sua pergunta novamente! 🌱"
+                        )
+                    )
             
     except Exception as e:
         logger.error(f"Erro ao processar documento PDF: {e}")
