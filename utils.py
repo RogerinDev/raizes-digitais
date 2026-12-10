@@ -1,16 +1,56 @@
 import asyncio
 import re
+from typing import List
 from telegram import Bot, Update
 from telegram.constants import ChatAction
 from telegram.ext import CallbackContext
 
+# Margem segura abaixo do limite rígido de 4096 caracteres por mensagem da API do Telegram
+TELEGRAM_MAX_MESSAGE_LEN = 4000
+
+def split_text_for_telegram(text: str, max_length: int = TELEGRAM_MAX_MESSAGE_LEN) -> List[str]:
+    """
+    Divide o texto em parágrafos naturais por quebra de linha e fatia com segurança
+    qualquer bloco que ultrapasse o limite de caracteres do Telegram, sem cortar palavras ao meio.
+    """
+    raw_paragraphs = [p.strip() for p in re.split(r'\n+', text) if p.strip()]
+    chunks: List[str] = []
+
+    for p in raw_paragraphs:
+        if len(p) <= max_length:
+            chunks.append(p)
+            continue
+
+        remaining = p
+        while len(remaining) > max_length:
+            window = remaining[:max_length]
+            # Prioriza quebrar no final de uma frase; se não houver, quebra no último espaço
+            split_idx = -1
+            for sep in (". ", "! ", "? ", "; "):
+                pos = window.rfind(sep)
+                if pos > max_length // 2:
+                    split_idx = max(split_idx, pos + 1)
+            if split_idx == -1:
+                split_idx = window.rfind(" ")
+            if split_idx <= 0:
+                split_idx = max_length
+
+            part = remaining[:split_idx].strip()
+            if part:
+                chunks.append(part)
+            remaining = remaining[split_idx:].strip()
+
+        if remaining:
+            chunks.append(remaining)
+
+    return chunks
+
 async def humanized_send_to_chat(bot: Bot, chat_id: int, text: str):
     """
-    Fatia a resposta por quebras de linha e envia cada parágrafo com delay simulando digitação,
-    criando um loop interativo e humano diretamente para um chat_id.
+    Fatia a resposta por quebras de linha (respeitando o teto de 4096 chars do Telegram)
+    e envia cada parágrafo com delay simulando digitação diretamente para um chat_id.
     """
-    # Quebra o texto por quebras de linha (seja \n ou \n\n) e remove espaços em branco extras
-    paragraphs = [p.strip() for p in re.split(r'\n+', text) if p.strip()]
+    paragraphs = split_text_for_telegram(text)
     
     for p in paragraphs:
         # Envia ação de 'digitando' para a API do Telegram

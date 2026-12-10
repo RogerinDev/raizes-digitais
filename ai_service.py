@@ -283,8 +283,11 @@ class AgriculturalAgent:
 
     def append_chemical_warning(self, text: str) -> str:
         """
-        Gatilho para adicionar aviso legal se a resposta envolver defensivos químicos.
+        Gatilho para adicionar aviso legal se a resposta envolver defensivos químicos,
+        evitando duplicar caso o modelo já tenha incluído o aviso no final.
         """
+        if "aviso: esta é uma orientação" in text.lower():
+            return text
         keywords = ['agrotóxico', 'defensivo', 'herbicida', 'fungicida', 'inseticida', 'pulverização', 'veneno', 'químico', 'aplicar', 'dosagem']
         if any(keyword in text.lower() for keyword in keywords):
             return text + """
@@ -556,37 +559,3 @@ def delete_global_documents_by_ids(doc_ids: Sequence[Any]) -> int:
             )
         conn.commit()
     return len(doc_ids)
-
-async def ask_pdf_for_user(text: str, question: str) -> str:
-    """
-    Fluxo do Produtor (PDF): Lê um PDF enviado e responde à pergunta com base no texto.
-    Utiliza LLM diretamente no modo chat para analisar o contexto local.
-    """
-    from langchain_core.prompts import PromptTemplate
-    
-    prompt_pdf = PromptTemplate.from_template(
-        "Baseado EXCLUSIVAMENTE no texto a seguir (extraído de um PDF), responda à pergunta do usuário.\n\n"
-        "Texto:\n{context}\n\n"
-        "Pergunta: {question}\n\n"
-        "REGRAS ESTRITAS:\n"
-        "1. PROIBIDO o uso de Markdown. Não use asteriscos, itálico, negrito.\n"
-        "2. Retorne apenas texto puro.\n"
-        "3. Não invente nada fora do texto fornecido."
-    )
-    
-    chain = prompt_pdf | llm
-    
-    # Protege a chamada do modelo para respeitar o limite de concorrência da API gratuita
-    async with agent_lock:
-        res = await chain.ainvoke({"context": text, "question": question})
-    
-    output = res.content
-    output = re.sub(r'(\*\*|\*|__|_|#)', '', output).strip()
-    
-    keywords = ['agrotóxico', 'defensivo', 'herbicida', 'fungicida', 'inseticida', 'pulverização', 'veneno', 'químico', 'aplicar', 'dosagem']
-    if any(keyword in output.lower() for keyword in keywords):
-        output += """
-
-Aviso: Esta é uma orientação baseada em literatura técnica. A avaliação presencial de um agrônomo é indispensável antes de qualquer aplicação."""
-    
-    return output

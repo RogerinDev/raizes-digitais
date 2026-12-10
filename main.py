@@ -1,6 +1,7 @@
 import asyncio
 import logging
 import os
+import tempfile
 import time
 import uuid
 from contextlib import asynccontextmanager
@@ -20,7 +21,6 @@ from utils import humanized_send_message, humanized_send_to_chat, extract_text_f
 from ai_service import (
     AgriculturalAgent,
     process_pdf_for_admin,
-    ask_pdf_for_user,
     open_db_pool,
     close_db_pool,
     get_db_connection,
@@ -289,19 +289,29 @@ async def handle_document_message(update: Update, context: ContextTypes.DEFAULT_
     """
     user_id = update.effective_user.id
     document = update.message.document
+    safe_file_name = os.path.basename(document.file_name or "")
 
-    if not document.file_name or not document.file_name.lower().endswith('.pdf'):
+    if not safe_file_name or not safe_file_name.lower().endswith('.pdf'):
         await context.bot.send_message(chat_id=user_id, text="Por favor, envie apenas arquivos PDF.")
         return
 
-    # Download do arquivo temporariamente
-    file = await context.bot.get_file(document.file_id)
-    file_path = f"/tmp/{document.file_name}"
-    await file.download_to_drive(file_path)
+    # Respeita o teto de 20 MB da Bot API do Telegram para downloads
+    if document.file_size and document.file_size > 20 * 1024 * 1024:
+        await context.bot.send_message(
+            chat_id=user_id,
+            text="O arquivo excede o limite de 20 MB suportado pelo Telegram. Por favor, envie um PDF menor."
+        )
+        return
+
+    with tempfile.NamedTemporaryFile(delete=False, suffix=".pdf") as tmp_file:
+        file_path = tmp_file.name
 
     try:
-        # Extrai e limpa o texto do PDF
-        text = extract_text_from_pdf(file_path)
+        # Download e extração em worker thread separada para não bloquear o event loop do FastAPI
+        file = await context.bot.get_file(document.file_id)
+        await file.download_to_drive(file_path)
+
+        text = await asyncio.to_thread(extract_text_from_pdf, file_path)
 
         if not text or not text.strip():
             await context.bot.send_message(
@@ -321,7 +331,7 @@ async def handle_document_message(update: Update, context: ContextTypes.DEFAULT_
             token = uuid.uuid4().hex[:8]
             pending_admin_pdfs[token] = {
                 "user_id": user_id,
-                "file_name": document.file_name,
+                "file_name": safe_file_name,
                 "text": text,
                 "caption": caption,
                 "created_at": time.time(),
@@ -333,7 +343,7 @@ async def handle_document_message(update: Update, context: ContextTypes.DEFAULT_
             ])
             await update.message.reply_text(
                 (
-                    f"📄 PDF recebido no modo Administrador: {document.file_name}\n"
+                    f"📄 PDF recebido no modo Administrador: {safe_file_name}\n"
                     f"Caracteres extraídos: {len(text.strip())}\n\n"
                     "Como deseja processar este arquivo?"
                 ),
@@ -344,7 +354,7 @@ async def handle_document_message(update: Update, context: ContextTypes.DEFAULT_
         else:
             await _save_pdf_to_conversation_memory(
                 user_id=user_id,
-                file_name=document.file_name,
+                file_name=safe_file_name,
                 text=text,
                 caption=caption,
                 update=update,
