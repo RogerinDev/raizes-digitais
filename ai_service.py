@@ -7,7 +7,7 @@ from langchain_google_genai import ChatGoogleGenerativeAI, GoogleGenerativeAIEmb
 from langchain_community.vectorstores import SupabaseVectorStore
 from langchain_postgres import PostgresChatMessageHistory
 from langchain_classic.agents import create_tool_calling_agent, AgentExecutor
-from langchain_core.messages import AIMessage, BaseMessage, HumanMessage
+from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, messages_from_dict
 from langchain_core.prompts import ChatPromptTemplate, MessagesPlaceholder
 from langchain_core.tools import tool
 from langchain_text_splitters import RecursiveCharacterTextSplitter
@@ -201,6 +201,30 @@ class PooledChatMessageHistory:
             )
             return history.get_messages()
 
+    def get_recent_messages(self, limit: int) -> List[BaseMessage]:
+        """
+        Carrega apenas as últimas `limit` mensagens diretamente do PostgreSQL
+        em ordem cronológica, evitando trafegar todo o histórico vitalício pela rede.
+        """
+        if limit <= 0:
+            return []
+        query = """
+        SELECT message
+        FROM (
+            SELECT id, message
+            FROM chat_memory
+            WHERE session_id = %s
+            ORDER BY id DESC
+            LIMIT %s
+        ) recent
+        ORDER BY recent.id ASC;
+        """
+        with get_db_connection() as conn:
+            with conn.cursor() as cursor:
+                cursor.execute(query, (self.session_uuid, limit))
+                items = [record[0] for record in cursor.fetchall()]
+        return messages_from_dict(items)
+
     def add_messages(self, messages: Sequence[BaseMessage]) -> None:
         with get_db_connection() as conn:
             history = PostgresChatMessageHistory(
@@ -276,6 +300,95 @@ Aviso: Esta é uma orientação baseada em literatura técnica. A avaliação pr
         text = re.sub(r'(\*\*|\*|__|_|#)', '', text)
         return text.strip()
 
+    @staticmethod
+    def _is_user_pdf_message(msg: BaseMessage) -> bool:
+        if not isinstance(msg, HumanMessage) or not isinstance(msg.content, str):
+            return False
+        return (
+            msg.content.startswith("[INÍCIO DE DOCUMENTO ENVIADO PELO PRODUTOR")
+            or msg.content.startswith("Aqui está um documento da minha fazenda")
+        )
+
+    @staticmethod
+    def _compact_pdf_content(content: str, keep_body: bool, max_doc_chars: int) -> str:
+        """
+        Compacta PDFs antigos na janela ativa e limita o tamanho máximo do PDF mais recente em memória.
+        """
+        first_line = content.splitlines()[0] if content else "[DOCUMENTO DO PRODUTOR]"
+        if not keep_body:
+            return (
+                f"{first_line}\n"
+                "[Conteúdo integral deste documento anterior foi omitido da janela ativa para economia de tokens. "
+                "Considere o documento mais recente ou peça reenvio caso o produtor pergunte sobre este arquivo antigo.]"
+            )
+        if len(content) <= max_doc_chars:
+            return content
+        closing_tag = "\n[FIM DE DOCUMENTO ENVIADO PELO PRODUTOR]"
+        cutoff = max(200, max_doc_chars - len(closing_tag) - 90)
+        return (
+            f"{content[:cutoff].rstrip()}\n"
+            "... [trecho final truncado para respeitar o limite de contexto da conversa] ..."
+            f"{closing_tag}"
+        )
+
+    def _prepare_windowed_history(self, messages: Sequence[BaseMessage]) -> List[BaseMessage]:
+        """
+        Aplica janela deslizante por quantidade de mensagens e orçamento total de caracteres,
+        garantindo início em HumanMessage para a API do Gemini.
+        """
+        max_msgs = max(2, settings.CHAT_HISTORY_MAX_MESSAGES)
+        max_chars = max(2000, settings.CHAT_HISTORY_MAX_CHARS)
+        max_doc_chars = max(1000, settings.CHAT_MAX_DOC_CHARS)
+
+        recent = list(messages)[-max_msgs:]
+        if not recent:
+            return []
+
+        pdf_indices = [idx for idx, m in enumerate(recent) if self._is_user_pdf_message(m)]
+        latest_pdf_idx = pdf_indices[-1] if pdf_indices else -1
+
+        normalized: List[BaseMessage] = []
+        for idx, msg in enumerate(recent):
+            text = msg.content if isinstance(msg.content, str) else str(msg.content)
+            if idx in pdf_indices:
+                text = self._compact_pdf_content(
+                    text,
+                    keep_body=(idx == latest_pdf_idx),
+                    max_doc_chars=max_doc_chars,
+                )
+                normalized.append(HumanMessage(content=text))
+            elif isinstance(msg, HumanMessage):
+                normalized.append(HumanMessage(content=text))
+            elif isinstance(msg, AIMessage):
+                normalized.append(AIMessage(content=text))
+            else:
+                normalized.append(msg)
+
+        selected_reversed: List[BaseMessage] = []
+        used_chars = 0
+        for msg in reversed(normalized):
+            content_str = msg.content if isinstance(msg.content, str) else str(msg.content)
+            msg_len = len(content_str)
+            if used_chars + msg_len > max_chars:
+                if not selected_reversed:
+                    truncated_text = content_str[:max_chars]
+                    selected_reversed.append(
+                        HumanMessage(content=truncated_text)
+                        if isinstance(msg, HumanMessage)
+                        else AIMessage(content=truncated_text)
+                    )
+                break
+            selected_reversed.append(msg)
+            used_chars += msg_len
+
+        windowed = list(reversed(selected_reversed))
+
+        # A API do Gemini exige que o primeiro turno do histórico seja sempre do usuário (HumanMessage)
+        while windowed and not isinstance(windowed[0], HumanMessage):
+            windowed.pop(0)
+
+        return windowed
+
     async def ainvoke(
         self,
         user_input: str,
@@ -286,7 +399,11 @@ Aviso: Esta é uma orientação baseada em literatura técnica. A avaliação pr
         Processa a entrada do usuário através do agente com memória.
         Persiste a mensagem do usuário ANTES de invocar o LLM para garantir recuperação em caso de queda ou erro 503/Timeout.
         """
-        chat_history = list(self.history.messages)
+        fetch_limit = max(2, settings.CHAT_HISTORY_MAX_MESSAGES) + 4
+        if hasattr(self.history, "get_recent_messages"):
+            chat_history = list(self.history.get_recent_messages(fetch_limit))
+        else:
+            chat_history = list(self.history.messages)[-fetch_limit:]
 
         # Evita duplicar a pergunta no banco caso ela já seja o último registro pendente (ex: retentativa após 503)
         already_pending_same_input = (
@@ -302,6 +419,13 @@ Aviso: Esta é uma orientação baseada em literatura técnica. A avaliação pr
         # para manter a alternância human -> ai e não enviar user_input duplicado junto com {input}
         while chat_history and isinstance(chat_history[-1], HumanMessage):
             chat_history.pop()
+
+        # Aplica janela deslizante de mensagens, compactação de PDFs antigos e teto de caracteres
+        chat_history = self._prepare_windowed_history(chat_history)
+        total_context_chars = sum(len(str(m.content)) for m in chat_history)
+        logger.info(
+            f"Janela de memória ativa (sessão {self.session_id}): {len(chat_history)} msg(s), {total_context_chars} chars."
+        )
 
         # Garante que apenas uma requisição acesse o LLM por vez
         async with agent_lock:

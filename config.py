@@ -20,6 +20,11 @@ class Settings(BaseSettings):
     RAG_MATCH_COUNT: int = 4
     RAG_MIN_SIMILARITY: float = 0.48
 
+    # Limites da Janela Deslizante de Memória (proteção de cota TPM e latência)
+    CHAT_HISTORY_MAX_MESSAGES: int = 16
+    CHAT_HISTORY_MAX_CHARS: int = 30000
+    CHAT_MAX_DOC_CHARS: int = 20000
+
     class Config:
         env_file = ".env"
         env_file_encoding = 'utf-8'
