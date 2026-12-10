@@ -16,6 +16,10 @@ class Settings(BaseSettings):
     DB_POOL_MAX_LIFETIME: float = 1800.0
     DB_POOL_TIMEOUT: float = 30.0
 
+    # Parâmetros de ajuste fino da Busca Híbrida (RAG)
+    RAG_MATCH_COUNT: int = 4
+    RAG_MIN_SIMILARITY: float = 0.48
+
     class Config:
         env_file = ".env"
         env_file_encoding = 'utf-8'
