@@ -9,6 +9,13 @@ class Settings(BaseSettings):
     SUPABASE_SERVICE_KEY: str
     POSTGRES_CONNECTION_STRING: str
 
+    # Parâmetros de escalabilidade do Pool PostgreSQL (ajustáveis via .env)
+    DB_POOL_MIN_SIZE: int = 1
+    DB_POOL_MAX_SIZE: int = 5
+    DB_POOL_MAX_IDLE: float = 300.0
+    DB_POOL_MAX_LIFETIME: float = 1800.0
+    DB_POOL_TIMEOUT: float = 30.0
+
     class Config:
         env_file = ".env"
         env_file_encoding = 'utf-8'

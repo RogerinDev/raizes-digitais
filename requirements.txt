@@ -6,6 +6,7 @@ langchain-google-genai
 langchain-community
 langchain-postgres
 psycopg[binary]
+psycopg-pool
 supabase
 pdfplumber
 pydantic
