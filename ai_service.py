@@ -254,12 +254,33 @@ Aviso: Esta é uma orientação baseada em literatura técnica. A avaliação pr
         text = re.sub(r'(\*\*|\*|__|_|#)', '', text)
         return text.strip()
 
-    async def ainvoke(self, user_input: str) -> str:
+    async def ainvoke(
+        self,
+        user_input: str,
+        persist_user_message: bool = True,
+        persist_ai_message: bool = True,
+    ) -> str:
         """
         Processa a entrada do usuário através do agente com memória.
+        Persiste a mensagem do usuário ANTES de invocar o LLM para garantir recuperação em caso de queda ou erro 503/Timeout.
         """
-        chat_history = self.history.messages
-        
+        chat_history = list(self.history.messages)
+
+        # Evita duplicar a pergunta no banco caso ela já seja o último registro pendente (ex: retentativa após 503)
+        already_pending_same_input = (
+            bool(chat_history)
+            and isinstance(chat_history[-1], HumanMessage)
+            and chat_history[-1].content.strip() == user_input.strip()
+        )
+
+        if persist_user_message and not already_pending_same_input:
+            self.history.add_user_message(user_input)
+
+        # Remove mensagens humanas sem resposta do final do histórico em memória
+        # para manter a alternância human -> ai e não enviar user_input duplicado junto com {input}
+        while chat_history and isinstance(chat_history[-1], HumanMessage):
+            chat_history.pop()
+
         # Garante que apenas uma requisição acesse o LLM por vez
         async with agent_lock:
             result = await self.agent_executor.ainvoke({
@@ -279,8 +300,9 @@ Aviso: Esta é uma orientação baseada em literatura técnica. A avaliação pr
         output = self.clean_markdown(output)
         output = self.append_chemical_warning(output)
         
-        # Salva as mensagens em uma única transação atômica para garantir a persistência correta
-        self.history.add_turn(user_input, output)
+        # Grava a resposta da IA (pode ser adiado pelo chamador para após confirmação de entrega no Telegram)
+        if persist_ai_message:
+            self.history.add_ai_message(output)
         
         return output
 

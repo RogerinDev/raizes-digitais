@@ -1,21 +1,21 @@
 import asyncio
 import re
-from telegram import Update
+from telegram import Bot, Update
 from telegram.constants import ChatAction
 from telegram.ext import CallbackContext
 
-async def humanized_send_message(update: Update, context: CallbackContext, text: str):
+async def humanized_send_to_chat(bot: Bot, chat_id: int, text: str):
     """
-    Fatia a resposta por \n\n e envia cada parágrafo com delay simulando digitação,
-    criando um loop interativo e humano.
+    Fatia a resposta por quebras de linha e envia cada parágrafo com delay simulando digitação,
+    criando um loop interativo e humano diretamente para um chat_id.
     """
     # Quebra o texto por quebras de linha (seja \n ou \n\n) e remove espaços em branco extras
     paragraphs = [p.strip() for p in re.split(r'\n+', text) if p.strip()]
     
     for p in paragraphs:
         # Envia ação de 'digitando' para a API do Telegram
-        await context.bot.send_chat_action(
-            chat_id=update.effective_chat.id, 
+        await bot.send_chat_action(
+            chat_id=chat_id, 
             action=ChatAction.TYPING
         )
         
@@ -24,10 +24,16 @@ async def humanized_send_message(update: Update, context: CallbackContext, text:
         await asyncio.sleep(delay)
         
         # Dispara a mensagem
-        await context.bot.send_message(
-            chat_id=update.effective_chat.id, 
+        await bot.send_message(
+            chat_id=chat_id, 
             text=p
         )
+
+async def humanized_send_message(update: Update, context: CallbackContext, text: str):
+    """
+    Wrapper compatível com handlers de Update que delega para humanized_send_to_chat.
+    """
+    await humanized_send_to_chat(context.bot, update.effective_chat.id, text)
 
 def extract_text_from_pdf(pdf_path: str) -> str:
     """

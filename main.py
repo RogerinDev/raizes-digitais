@@ -4,7 +4,7 @@ import os
 import time
 import uuid
 from contextlib import asynccontextmanager
-from fastapi import FastAPI, Request, BackgroundTasks
+from fastapi import FastAPI, Request
 from telegram import Update, Bot, InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.ext import (
     Application,
@@ -16,7 +16,7 @@ from telegram.ext import (
 )
 
 from config import settings
-from utils import humanized_send_message, extract_text_from_pdf
+from utils import humanized_send_message, humanized_send_to_chat, extract_text_from_pdf
 from ai_service import (
     AgriculturalAgent,
     process_pdf_for_admin,
@@ -40,24 +40,26 @@ logger = logging.getLogger(__name__)
 # Configuração do Bot e Application (Python-Telegram-Bot)
 bot = Bot(token=settings.TELEGRAM_BOT_TOKEN)
 application = Application.builder().token(settings.TELEGRAM_BOT_TOKEN).build()
+active_update_tasks: set[asyncio.Task] = set()
 
 async def recuperar_mensagens_pendentes(app: Application):
     """
     Varre o banco de dados em busca de mensagens que ficaram sem resposta do bot (última mensagem == 'human')
-    e as processa em background.
+    e as processa em background sem duplicar registros e mantendo o envio humanizado.
     """
     logger.info("Iniciando varredura de mensagens pendentes no banco...")
     try:
+        pendentes_processadas = 0
         # Query para buscar a última mensagem de cada sessão cruzando com o chat_mapping
         query = """
         WITH RankedMessages AS (
-            SELECT session_id, message,
+            SELECT id, session_id, message,
                    ROW_NUMBER() OVER(PARTITION BY session_id ORDER BY id DESC) as rn
             FROM chat_memory
         )
-        SELECT rm.session_id, rm.message, cm.telegram_chat_id
+        SELECT rm.id, rm.session_id::text, rm.message, cm.telegram_chat_id
         FROM RankedMessages rm
-        JOIN chat_mapping cm ON rm.session_id = cm.uuid_session_id
+        JOIN chat_mapping cm ON rm.session_id::text = cm.uuid_session_id::text
         WHERE rm.rn = 1;
         """
         with get_db_connection() as conn:
@@ -65,17 +67,29 @@ async def recuperar_mensagens_pendentes(app: Application):
                 cursor.execute(query)
                 results = cursor.fetchall()
         
-        for session_uuid, message_json, telegram_chat_id in results:
+        for msg_id, session_uuid, message_json, telegram_chat_id in results:
             msg_type = message_json.get("type")
             if msg_type == "human":
-                # Bot não respondeu a essa mensagem!
+                # Verifica se a sessão não recebeu nova interação ao vivo desde o snapshot inicial
+                with get_db_connection() as conn:
+                    with conn.cursor() as cursor:
+                        cursor.execute(
+                            "SELECT MAX(id) FROM chat_memory WHERE session_id::text = %s;",
+                            (str(session_uuid),),
+                        )
+                        row = cursor.fetchone()
+                        if not row or row[0] != msg_id:
+                            logger.info(
+                                f"Sessão do usuário {telegram_chat_id} já avançou ao vivo; pulando recuperação antiga."
+                            )
+                            continue
+
                 content = message_json.get("data", {}).get("content", "")
                 
                 # Ignora comandos de barra (como /start) que ficaram travados no banco de reboots anteriores
                 if content.startswith("/"):
                     logger.info(f"Descartando comando fantasma do usuário {telegram_chat_id}: {content}")
                     try:
-                        # Adiciona uma mensagem vazia da IA só para mudar o último registro e destravar a fila
                         agent = AgriculturalAgent(session_id=str(telegram_chat_id))
                         agent.history.add_ai_message("Comando interceptado.")
                     except Exception:
@@ -85,16 +99,24 @@ async def recuperar_mensagens_pendentes(app: Application):
                 logger.info(f"Recuperando pendência do usuário Telegram ID: {telegram_chat_id}")
                 
                 try:
-                    # Instanciamos o agente passando o ID real numérico para que ele obedeça a lógica local de hash
+                    # persist_user_message=False pois a pergunta já está salva; persist_ai_message=False para só confirmar após entrega
                     agent = AgriculturalAgent(session_id=str(telegram_chat_id))
-                    response = await agent.ainvoke(content)
+                    response = await agent.ainvoke(
+                        content,
+                        persist_user_message=False,
+                        persist_ai_message=False,
+                    )
                     
-                    # Usa o telegram_chat_id real recuperado pelo JOIN
-                    await app.bot.send_message(chat_id=telegram_chat_id, text=response)
+                    # Envia de forma humanizada e fatiada para o produtor
+                    await humanized_send_to_chat(app.bot, telegram_chat_id, response)
+                    agent.history.add_ai_message(response)
+                    pendentes_processadas += 1
                 except Exception as ex:
                     logger.error(f"Falha ao enviar resposta recuperada: {ex}")
                     
-        logger.info("Varredura de mensagens pendentes concluída.")
+        logger.info(
+            f"Varredura de mensagens pendentes concluída ({pendentes_processadas} recuperada(s) em {len(results)} sessão(ões))."
+        )
     except Exception as e:
         logger.error(f"Erro geral na recuperação de mensagens: {e}")
 
@@ -121,6 +143,12 @@ async def lifespan(app: FastAPI):
         yield
     finally:
         logger.info("Encerrando aplicação e liberando conexões PostgreSQL...")
+        if active_update_tasks:
+            tasks_to_cancel = list(active_update_tasks)
+            for t in tasks_to_cancel:
+                if not t.done():
+                    t.cancel()
+            await asyncio.gather(*tasks_to_cancel, return_exceptions=True)
         if recovery_task and not recovery_task.done():
             recovery_task.cancel()
             try:
@@ -170,11 +198,14 @@ async def handle_text_message(update: Update, context: ContextTypes.DEFAULT_TYPE
         # Envia a ação de digitando imediatamente para dar feedback
         await context.bot.send_chat_action(chat_id=user_id, action="typing")
         
-        # Executa o Agente LangChain
-        response = await agent.ainvoke(text)
+        # Executa o Agente LangChain (só confirma a resposta da IA no banco após entregar no Telegram)
+        response = await agent.ainvoke(text, persist_ai_message=False)
         
         # Envia a resposta de forma humanizada e fatiada
         await humanized_send_message(update, context, response)
+        
+        # Confirma a entrega gravando a resposta da IA no histórico
+        agent.history.add_ai_message(response)
         
     except Exception as e:
         logger.error(f"Erro ao processar mensagem de texto (Timeout/503/Outros): {e}")
@@ -238,8 +269,9 @@ async def _save_pdf_to_conversation_memory(
     if caption:
         try:
             await context.bot.send_chat_action(chat_id=user_id, action="typing")
-            response = await agent.ainvoke(caption)
+            response = await agent.ainvoke(caption, persist_ai_message=False)
             await humanized_send_message(update, context, response)
+            agent.history.add_ai_message(response)
         except Exception as ai_err:
             logger.error(f"Erro ao responder legenda do PDF (Timeout/503/Outros): {ai_err}")
             await context.bot.send_message(
@@ -503,7 +535,7 @@ application.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_t
 application.add_handler(MessageHandler(filters.Document.ALL, handle_document_message))
 
 @app.post("/webhook")
-async def telegram_webhook(request: Request, background_tasks: BackgroundTasks):
+async def telegram_webhook(request: Request):
     """
     Endpoint chamado pelo Telegram sempre que houver uma atualização.
     """
@@ -511,8 +543,10 @@ async def telegram_webhook(request: Request, background_tasks: BackgroundTasks):
         update_data = await request.json()
         update = Update.de_json(update_data, application.bot)
         
-        # Envia para a Background Task do FastAPI em vez de esperar a IA concluir
-        background_tasks.add_task(application.process_update, update)
+        # Agenda em task assíncrona rastreada (retorna 200 OK imediato e permite cancelamento limpo no Ctrl+C)
+        task = asyncio.create_task(application.process_update(update))
+        active_update_tasks.add(task)
+        task.add_done_callback(active_update_tasks.discard)
         
         # Retorna 200 OK imediatamente para o Telegram
         return {"ok": True}
