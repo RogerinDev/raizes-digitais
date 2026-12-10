@@ -1,17 +1,84 @@
 import re
-from typing import List, Dict, Any
+import logging
+import threading
+from contextlib import contextmanager
+from typing import List, Dict, Any, Optional, Sequence
 from langchain_google_genai import ChatGoogleGenerativeAI, GoogleGenerativeAIEmbeddings
 from langchain_community.vectorstores import SupabaseVectorStore
 from langchain_postgres import PostgresChatMessageHistory
 from langchain_classic.agents import create_tool_calling_agent, AgentExecutor
+from langchain_core.messages import AIMessage, BaseMessage, HumanMessage
 from langchain_core.prompts import ChatPromptTemplate, MessagesPlaceholder
 from langchain_core.tools import tool
 from langchain_text_splitters import RecursiveCharacterTextSplitter
 from supabase import create_client, Client
-import psycopg
+from psycopg_pool import ConnectionPool
 import uuid
 import asyncio
 from config import settings
+
+logger = logging.getLogger(__name__)
+
+# Gerenciamento centralizado e thread-safe do Pool de Conexões PostgreSQL
+_db_pool: Optional[ConnectionPool] = None
+_pool_init_lock = threading.Lock()
+
+def open_db_pool(wait: bool = False) -> ConnectionPool:
+    """
+    Inicializa (ou retorna) o pool global de conexões PostgreSQL.
+    Compatível com Session Pooler (5432) e Transaction Pooler/PgBouncer (6543) via prepare_threshold=None.
+    """
+    global _db_pool
+    with _pool_init_lock:
+        if _db_pool is None or _db_pool.closed:
+            _db_pool = ConnectionPool(
+                conninfo=settings.POSTGRES_CONNECTION_STRING,
+                min_size=settings.DB_POOL_MIN_SIZE,
+                max_size=settings.DB_POOL_MAX_SIZE,
+                max_idle=settings.DB_POOL_MAX_IDLE,
+                max_lifetime=settings.DB_POOL_MAX_LIFETIME,
+                timeout=settings.DB_POOL_TIMEOUT,
+                check=ConnectionPool.check_connection,
+                kwargs={
+                    "prepare_threshold": None,
+                    "connect_timeout": 10,
+                },
+                open=False,
+            )
+            _db_pool.open(wait=wait, timeout=settings.DB_POOL_TIMEOUT)
+            logger.info(
+                f"Pool PostgreSQL iniciado (min={settings.DB_POOL_MIN_SIZE}, max={settings.DB_POOL_MAX_SIZE})."
+            )
+    return _db_pool
+
+def close_db_pool() -> None:
+    """
+    Fecha graciosamente todas as conexões do pool no encerramento da aplicação.
+    """
+    global _db_pool
+    with _pool_init_lock:
+        if _db_pool is not None and not _db_pool.closed:
+            _db_pool.close()
+            logger.info("Pool PostgreSQL encerrado com sucesso.")
+        _db_pool = None
+
+@contextmanager
+def get_db_connection():
+    """
+    Empresta uma conexão saudável do pool apenas durante os milissegundos da query SQL
+    e garante devolução imediata ao sair do bloco with (inclusive em exceções).
+    """
+    pool = open_db_pool()
+    with pool.connection() as conn:
+        yield conn
+
+def get_db_pool_stats() -> Dict[str, Any]:
+    """
+    Retorna estatísticas em tempo real do pool para monitoramento (/health).
+    """
+    if _db_pool is None or _db_pool.closed:
+        return {"status": "closed"}
+    return {"status": "open", **_db_pool.get_stats()}
 
 # Trava global para enfileirar as requisições à API do Gemini e evitar bloqueios de concorrência
 agent_lock = asyncio.Lock()
@@ -93,6 +160,56 @@ prompt = ChatPromptTemplate.from_messages([
 # Criando o Agente e o Executor
 agent = create_tool_calling_agent(llm, tools, prompt)
 
+class PooledChatMessageHistory:
+    """
+    Gerencia o histórico no PostgreSQL emprestando conexão do pool apenas durante
+    a leitura/escrita SQL, liberando o banco durante a inferência da IA.
+    """
+    def __init__(self, table_name: str, session_uuid: str):
+        self.table_name = table_name
+        self.session_uuid = session_uuid
+
+    @property
+    def messages(self) -> List[BaseMessage]:
+        with get_db_connection() as conn:
+            history = PostgresChatMessageHistory(
+                self.table_name,
+                self.session_uuid,
+                sync_connection=conn,
+            )
+            return history.get_messages()
+
+    def add_messages(self, messages: Sequence[BaseMessage]) -> None:
+        with get_db_connection() as conn:
+            history = PostgresChatMessageHistory(
+                self.table_name,
+                self.session_uuid,
+                sync_connection=conn,
+            )
+            history.add_messages(messages)
+
+    def add_user_message(self, message: str) -> None:
+        self.add_messages([HumanMessage(content=message)])
+
+    def add_ai_message(self, message: str) -> None:
+        self.add_messages([AIMessage(content=message)])
+
+    def add_turn(self, user_message: str, ai_message: str) -> None:
+        """Grava pergunta e resposta em uma única transação atômica e um único checkout do pool."""
+        self.add_messages([
+            HumanMessage(content=user_message),
+            AIMessage(content=ai_message),
+        ])
+
+    def clear(self) -> None:
+        with get_db_connection() as conn:
+            history = PostgresChatMessageHistory(
+                self.table_name,
+                self.session_uuid,
+                sync_connection=conn,
+            )
+            history.clear()
+
 class AgriculturalAgent:
     def __init__(self, session_id: str):
         self.session_id = session_id
@@ -108,15 +225,9 @@ class AgriculturalAgent:
                 "telegram_chat_id": int(session_id)
             }).execute()
         except Exception as e:
-            import logging
-            logging.getLogger(__name__).error(f"Erro ao salvar mapping: {e}")
+            logger.error(f"Erro ao salvar mapping: {e}")
         
-        conn = psycopg.connect(settings.POSTGRES_CONNECTION_STRING)
-        self.history = PostgresChatMessageHistory(
-            "chat_memory",
-            session_uuid,
-            sync_connection=conn
-        )
+        self.history = PooledChatMessageHistory("chat_memory", session_uuid)
         
         self.agent_executor = AgentExecutor(
             agent=agent, 
@@ -168,25 +279,115 @@ Aviso: Esta é uma orientação baseada em literatura técnica. A avaliação pr
         output = self.clean_markdown(output)
         output = self.append_chemical_warning(output)
         
-        # Salva as mensagens manualmente para garantir a persistência correta
-        self.history.add_user_message(user_input)
-        self.history.add_ai_message(output)
+        # Salva as mensagens em uma única transação atômica para garantir a persistência correta
+        self.history.add_turn(user_input, output)
         
         return output
 
-async def process_pdf_for_admin(text: str):
+async def process_pdf_for_admin(text: str, source_name: str = "manual.pdf") -> int:
     """
-    Fluxo do Administrador: Processa o PDF, fatia em pedaços e converte em embeddings.
+    Fluxo do Administrador: Processa o PDF, fatia em pedaços com metadados do arquivo
+    e converte em embeddings na base global. Retorna o total de trechos salvos.
     """
+    from datetime import datetime, timezone
+
     text_splitter = RecursiveCharacterTextSplitter(
         chunk_size=1000,
         chunk_overlap=200,
         separators=["\n\n", "\n", " ", ""]
     )
     docs = text_splitter.create_documents([text])
-    
+    uploaded_at = datetime.now(timezone.utc).isoformat()
+    total_chunks = len(docs)
+    for idx, doc in enumerate(docs, start=1):
+        doc.metadata = {
+            "source": source_name,
+            "chunk_index": idx,
+            "total_chunks": total_chunks,
+            "uploaded_at": uploaded_at,
+        }
+
     # Salvar no Vector Store
     await vector_store.aadd_documents(docs)
+    return total_chunks
+
+def list_global_documents() -> List[Dict[str, Any]]:
+    """
+    Lista os documentos indexados na tabela global documents agrupados por origem (metadata->>'source').
+    """
+    query = """
+    SELECT
+        COALESCE(NULLIF(metadata->>'source', ''), '(Sem nome / Legado)') AS source,
+        COUNT(*) AS chunks,
+        MIN(id) AS min_id,
+        MAX(id) AS max_id
+    FROM documents
+    GROUP BY 1
+    ORDER BY MAX(id) DESC;
+    """
+    with get_db_connection() as conn:
+        with conn.cursor() as cursor:
+            cursor.execute(query)
+            rows = cursor.fetchall()
+    return [
+        {"source": r[0], "chunks": r[1], "min_id": r[2], "max_id": r[3]}
+        for r in rows
+    ]
+
+def search_global_documents_for_removal(target: str) -> List[Dict[str, Any]]:
+    """
+    Busca trechos na tabela global documents para pré-visualização antes de excluir.
+    Suporta 'ultimos [N]' (últimos trechos inseridos) ou busca por nome do arquivo / conteúdo textual.
+    """
+    cleaned = target.strip()
+    parts = cleaned.lower().split()
+
+    with get_db_connection() as conn:
+        with conn.cursor() as cursor:
+            if parts and parts[0] in ("ultimos", "últimos"):
+                limit_n = 5
+                if len(parts) > 1 and parts[1].isdigit():
+                    limit_n = max(1, min(int(parts[1]), 50))
+                cursor.execute(
+                    """
+                    SELECT id, COALESCE(NULLIF(metadata->>'source', ''), '(Sem nome / Legado)'), left(content, 100)
+                    FROM documents
+                    ORDER BY id DESC
+                    LIMIT %s;
+                    """,
+                    (limit_n,),
+                )
+            else:
+                pattern = f"%{cleaned}%"
+                cursor.execute(
+                    """
+                    SELECT id, COALESCE(NULLIF(metadata->>'source', ''), '(Sem nome / Legado)'), left(content, 100)
+                    FROM documents
+                    WHERE COALESCE(metadata->>'source', '') ILIKE %s
+                       OR content ILIKE %s
+                    ORDER BY id DESC
+                    LIMIT 500;
+                    """,
+                    (pattern, pattern),
+                )
+            rows = cursor.fetchall()
+
+    return [{"id": r[0], "source": r[1], "preview": r[2]} for r in rows]
+
+def delete_global_documents_by_ids(doc_ids: Sequence[Any]) -> int:
+    """
+    Remove da tabela global documents exclusivamente os IDs confirmados pelo administrador.
+    """
+    if not doc_ids:
+        return 0
+    with get_db_connection() as conn:
+        with conn.cursor() as cursor:
+            cursor.executemany(
+                "DELETE FROM documents WHERE id = %s;",
+                [(doc_id,) for doc_id in doc_ids],
+            )
+        conn.commit()
+    return len(doc_ids)
 
 async def ask_pdf_for_user(text: str, question: str) -> str:
     """
